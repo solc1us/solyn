@@ -10,13 +10,34 @@ import { isChatText } from "./contracts";
 const date = createTaskInput.shape.dueDate.unwrap();
 export const searchTasksToolInput = z
   .strictObject({
-    title: searchNotesInput.shape.query.nullable().optional(),
-    projectName: searchNotesInput.shape.query.nullable().optional(),
-    status: z.enum(["todo", "in_progress", "blocked", "done", "pending"]).nullable().optional(),
-    priority: z.enum(["any", "none", "urgent", "high", "medium", "low"]).optional(),
-    dueDateFrom: date.optional(),
-    dueDateTo: date.optional(),
-    overdueBefore: date.optional(),
+    title: searchNotesInput.shape.query
+      .nullable()
+      .optional()
+      .describe("Literal task-title substring; omit if unused."),
+    projectName: searchNotesInput.shape.query
+      .nullable()
+      .optional()
+      .describe("Main: literal project-name filter. Project Chat: omit/null."),
+    status: z
+      .enum(["todo", "in_progress", "blocked", "done", "pending"])
+      .nullable()
+      .optional()
+      .describe(
+        "pending = unfinished/incomplete/belum selesai: Todo, In Progress AND Blocked. todo = explicitly Todo only. Overdue: omit unless narrower status explicitly requested.",
+      ),
+    priority: z
+      .enum(["any", "none", "urgent", "high", "medium", "low"])
+      .optional()
+      .describe("Omit/any = unrestricted; none = no priority."),
+    dueDateFrom: date
+      .optional()
+      .describe("Inclusive YYYY-MM-DD lower bound; incomplete range uses status=pending."),
+    dueDateTo: date.optional().describe("Inclusive YYYY-MM-DD upper bound."),
+    overdueBefore: date
+      .optional()
+      .describe(
+        "Due date strictly BEFORE this YYYY-MM-DD, already excludes Done; do not add todo unless explicitly requested.",
+      ),
   })
   .refine((v) => !v.dueDateFrom || !v.dueDateTo || v.dueDateFrom <= v.dueDateTo);
 export const taskSearchResult = z.strictObject({

@@ -92,6 +92,92 @@ const owned = (sql: string, params: unknown[]) => {
   assert.ok(params.includes("owner"));
 };
 
+test("actual read SQL distinguishes pending/Todo, inclusive ranges and strict overdue without erasing narrower filters", async () => {
+  const module: string = "bun:sqlite";
+  const { Database } = (await import(module)) as {
+    Database: new (path: string) => {
+      exec(sql: string): void;
+      query(sql: string): { values(bindings: Record<string, unknown>): unknown[][] };
+      close(): void;
+    };
+  };
+  const memory = new Database(":memory:");
+  const id = (n: number) => `33333333-3333-4333-8333-${String(n).padStart(12, "0")}`;
+  memory.exec(`create table projects(id text primary key, owner_id text, name text);
+    create table tasks(id text primary key, project_id text, title text, description text, status text, priority text, assignee text, due_date text, version integer default 1, updated_at text);
+    insert into projects values('${projectId}','owner','Owned'),('${taskId}','other','Foreign');`);
+  for (const [n, status, due, project] of [
+    [1, "todo", "2026-11-01", projectId],
+    [2, "in_progress", "2026-11-02", projectId],
+    [3, "blocked", "2026-11-03", projectId],
+    [4, "done", "2026-11-01", projectId],
+    [5, "in_progress", "2026-11-04", projectId],
+    [6, "blocked", null, projectId],
+    [7, "todo", "2026-11-01", taskId],
+    [8, "todo", "2026-11-05", projectId],
+  ] as const) {
+    memory.exec(
+      `insert into tasks values('${id(n)}','${project}','Task ${n}',null,'${status}',null,null,${due ? `'${due}'` : "null"},1,'2026-11-01');`,
+    );
+  }
+  const db = createDb({ DATABASE_URL: "postgresql://unused:unused@127.0.0.1:1/unused" });
+  const query = async (config: { text: string }, params: unknown[] = []) => {
+    if (/^(begin isolation level repeatable read read only|commit|rollback)$/.test(config.text))
+      return { rows: [], rowCount: 0 };
+    owned(config.text, params);
+    // Only translate PostgreSQL's text-prefix function; execute original owner,
+    // status/date predicates, ordering and limits. Not PostgreSQL/MVCC proof.
+    const sql = config.text.replace(
+      'left("tasks"."description", 160)',
+      'substr("tasks"."description", 1, 160)',
+    );
+    const rows = memory
+      .query(sql)
+      .values(Object.fromEntries(params.map((value, i) => [`$${i + 1}`, value])));
+    return { rows, rowCount: rows.length };
+  };
+  db.$client.query = query as typeof db.$client.query;
+  db.$client.connect = (async () => ({
+    query,
+    on() {},
+    off() {},
+    release() {},
+  })) as unknown as typeof db.$client.connect;
+  const service = createWorkspaceService({
+    db,
+    getSession: async () => ({ user: { id: "owner" } }),
+  });
+  try {
+    for (const [filters, expected] of [
+      [{ status: "pending", dueDateFrom: "2026-11-01", dueDateTo: "2026-11-03" }, [1, 2, 3]],
+      [{ status: "todo" }, [1, 8]],
+      [{ overdueBefore: "2026-11-04" }, [1, 2, 3]],
+      [{ overdueBefore: "2026-11-04", status: "blocked" }, [3]],
+      [{ overdueBefore: "2026-11-04", status: "in_progress" }, [2]],
+      [{ overdueBefore: "2026-11-04", status: "todo" }, [1]],
+      [{ overdueBefore: "2026-11-04", status: "done" }, []],
+      [{ status: "pending" }, [1, 2, 3, 5, 6, 8]],
+      [{ overdueBefore: "2020-01-01" }, []],
+    ] as const) {
+      const normalized = taskSearchQuery(
+        filters,
+        null,
+        "2026-11-01 2026-11-03 2026-11-04 2020-01-01",
+      );
+      const result = await service.searchTasks(normalized);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (!result.ok) throw Error("read failed");
+      assert.deepEqual(
+        result.data.items.map((task) => task.id).sort(),
+        expected.map(id).sort(),
+        JSON.stringify(filters),
+      );
+    }
+  } finally {
+    memory.close();
+  }
+});
+
 test("task search SQL applies literal title/project, pending, nullable priority and inclusive dates before the eleven-row lookahead", async () => {
   const f = fixture([
     begin,

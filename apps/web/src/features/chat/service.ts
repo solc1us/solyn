@@ -692,8 +692,9 @@ export function createChatService({
               const user = existing.find((row) => row.role === "user");
               const assistant = existing.find((row) => row.role === "assistant");
               if (existing.length !== 2 || !user || !assistant) throw new Error("Incomplete turn");
-              if (user.content !== value.content || assistant.modelId !== value.modelId)
-                throw conflict();
+              // Model configuration is not turn identity: replay returns the stored
+              // model/result, including pending/failed turns, and never regenerates.
+              if (user.content !== value.content) throw conflict();
               const proposal = await proposalFor(tx, ownerId, assistant);
               const managementProposal = await managementFor(tx, ownerId, assistant);
               const sources = await readSources(tx, ownerId, conversation.projectId, [

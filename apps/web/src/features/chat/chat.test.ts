@@ -1570,21 +1570,62 @@ for (const status of ["pending", "completed", "failed", "stopped"]) {
   });
 }
 
-test("replay with changed content/model conflicts; incomplete persisted pair fails closed", async () => {
+test("replay with changed content conflicts; incomplete persisted pair fails closed", async () => {
   for (const [rows, code] of [
     [[messageRow("user", "completed", "Different"), messageRow()], "CONFLICT"],
-    [
-      [
-        messageRow("user", "completed", content),
-        [...messageRow().slice(0, 6), "other/model", now, now],
-      ],
-      "CONFLICT",
-    ],
     [[messageRow()], "UNAVAILABLE"],
   ] as const) {
     const f = fixture([begin, lock, replay(rows.map((row) => [...row])), clock(), rollback]);
     failure(await f.service.beginTurn(beginInput), code);
     exhausted(f);
+  }
+});
+
+test("new turns persist the server-selected model in the existing model column", async () => {
+  for (const selected of ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) {
+    const row = messageRow();
+    row[6] = selected;
+    const insertion = {
+      ...insertTurn,
+      rows: [messageRow("user", "completed", content), row],
+      inspect: (_sql: string, params: unknown[]) => {
+        assert.ok(params.includes(selected));
+        assert.ok(!params.includes(modelId));
+      },
+    };
+    const f = fixture([begin, lock, replay(), clock(), pending(), insertion, touch, commit]);
+    const result = data(await f.service.beginTurn({ ...beginInput, modelId: selected }));
+    assert.equal(result.replayed, false);
+    assert.equal(result.assistant.modelId, selected);
+    exhausted(f);
+  }
+});
+
+test("model configuration changes preserve every existing turn status and original model without writes", async () => {
+  for (const configured of ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) {
+    const stored =
+      configured === "openai/gpt-oss-20b" ? "openai/gpt-oss-120b" : "openai/gpt-oss-20b";
+    for (const status of ["pending", "completed", "failed", "stopped"]) {
+      const persisted = messageRow("assistant", status);
+      persisted[6] = stored;
+      const f = fixture([
+        begin,
+        lock,
+        replay([messageRow("user", "completed", content), persisted]),
+        clock(),
+        ...(status === "completed" ? [{ sql: /from "note_proposals"/, rows: [] }] : []),
+        commit,
+      ]);
+      const result = data(await f.service.beginTurn({ ...beginInput, modelId: configured }));
+      assert.equal(result.replayed, true);
+      assert.equal(result.assistant.modelId, stored);
+      assert.equal(result.assistant.status, status);
+      assert.equal(
+        f.calls.some((sql) => /^(insert|update)/.test(sql)),
+        false,
+      );
+      exhausted(f);
+    }
   }
 });
 

@@ -2,7 +2,8 @@
 // Node built-ins deliberately prevent this module from entering a browser bundle.
 import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { APICallError, StreamProviderError } from "ai";
+import { APICallError, StreamProviderError, type LanguageModelUsage } from "ai";
+import { resolveGroqModel, type GroqModelId } from "./model-config";
 import { z } from "zod";
 
 const tools = [
@@ -72,6 +73,7 @@ const categories: DiagnosticCategory[] = [
   "cancelled",
 ];
 export type AIErrorContext = {
+  model?: GroqModelId;
   code: string;
   step?: number;
   tool?: string;
@@ -139,7 +141,7 @@ export function safeAIDiagnostic(context: AIErrorContext, error?: unknown) {
     timestamp: new Date().toISOString(),
     code,
     provider: "groq",
-    model: "openai/gpt-oss-120b",
+    model: resolveGroqModel(context.model),
     category: categories.includes(category) ? category : "provider_failure",
     stage: ["generation", "retrieval", "finalization"].includes(context.stage)
       ? context.stage
@@ -155,6 +157,7 @@ export function safeAIDiagnostic(context: AIErrorContext, error?: unknown) {
     ...(status ? { httpStatus: status } : {}),
     ...(requestId ? { requestId } : {}),
     ...(schemaFields.length ? { schemaFields } : {}),
+    ...safeRateLimits(APICallError.isInstance(error) ? error.responseHeaders : undefined),
   };
 }
 export const AI_LOG_MAX_BYTES = 1_048_576;
@@ -168,38 +171,134 @@ export function aiErrorLogPath(cwd: string) {
   if (!web) throw new Error("Web workspace not found");
   return join(web, "logs", "ai-error-log.txt");
 }
-export function createAIErrorLogger(
-  options: {
-    cwd?: () => string;
-    production?: () => boolean;
-    consoleError?: (line: string) => void;
-  } = {},
-) {
+type LogOptions = {
+  cwd?: () => string;
+  production?: () => boolean;
+  consoleError?: (line: string) => void;
+  consoleInfo?: (line: string) => void;
+};
+// Both sinks receive an already allowlisted record, never raw SDK objects.
+function writeRecord(record: object, usage: boolean, options: LogOptions) {
+  const line = JSON.stringify(record) + "\n";
+  if (
+    (options.production ?? (() => process.env.NODE_ENV === "production" || !!process.env.VERCEL))()
+  ) {
+    (usage ? (options.consoleInfo ?? console.info) : (options.consoleError ?? console.error))(
+      line.trimEnd(),
+    );
+    return;
+  }
+  const path = usage
+    ? join(dirname(aiErrorLogPath((options.cwd ?? process.cwd)())), "ai-usage-log.txt")
+    : aiErrorLogPath((options.cwd ?? process.cwd)());
+  mkdirSync(dirname(path), { recursive: true });
+  const size = existsSync(path) ? statSync(path).size : 0;
+  if (size + Buffer.byteLength(line) > AI_LOG_MAX_BYTES) {
+    rmSync(path + ".1", { force: true });
+    if (existsSync(path)) renameSync(path, path + ".1");
+  }
+  appendFileSync(path, line, { encoding: "utf8", mode: 0o600 });
+}
+export function createAIErrorLogger(options: LogOptions = {}) {
   return (context: AIErrorContext, error?: unknown): void => {
     try {
-      const line = JSON.stringify(safeAIDiagnostic(context, error)) + "\n";
-      if (
-        (
-          options.production ??
-          (() => process.env.NODE_ENV === "production" || !!process.env.VERCEL)
-        )()
-      ) {
-        (options.consoleError ?? console.error)(line.trimEnd());
-        return;
-      }
-      const path = aiErrorLogPath((options.cwd ?? process.cwd)());
-      mkdirSync(dirname(path), { recursive: true });
-      const size = existsSync(path) ? statSync(path).size : 0;
-      if (size + Buffer.byteLength(line) > AI_LOG_MAX_BYTES) {
-        rmSync(path + ".1", { force: true });
-        if (existsSync(path)) renameSync(path, path + ".1");
-      }
-      // One bounded record, one append. Rotation is best-effort for local dev,
-      // not a multi-process audit log. Production/Vercel never touch this path.
-      appendFileSync(path, line, { encoding: "utf8", mode: 0o600 });
+      writeRecord(safeAIDiagnostic(context, error), false, options);
     } catch {
-      /* Diagnostics must never alter generation/persistence/responses. */
+      /* Diagnostics never alter generation/persistence/responses. */
+    }
+  };
+}
+const count = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+export function safeRateLimits(headers?: Record<string, string>) {
+  const result: Record<string, number | string> = {};
+  for (const [header, key] of [
+    ["x-ratelimit-limit-requests", "limitRequests"],
+    ["x-ratelimit-limit-tokens", "limitTokens"],
+    ["x-ratelimit-remaining-requests", "remainingRequests"],
+    ["x-ratelimit-remaining-tokens", "remainingTokens"],
+  ]) {
+    const value = headers?.[header!];
+    if (value && /^\d{1,15}$/.test(value) && count(Number(value)) !== undefined)
+      result[key!] = Number(value);
+  }
+  const retry = headers?.["retry-after"];
+  if (retry && /^\d{1,6}(?:\.\d{1,3})?$/.test(retry)) result.retryAfterSeconds = Number(retry);
+  else if (
+    retry &&
+    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(
+      retry,
+    ) &&
+    Number.isFinite(Date.parse(retry))
+  )
+    result.retryAfterAt = new Date(retry).toISOString();
+  for (const [header, key] of [
+    ["x-ratelimit-reset-requests", "resetRequests"],
+    ["x-ratelimit-reset-tokens", "resetTokens"],
+  ]) {
+    const value = headers?.[header!];
+    if (value && value.length <= 48 && /^(?:\d{1,8}(?:\.\d{1,3})?(?:ms|s|m|h|d)){1,5}$/.test(value))
+      result[key!] = value;
+  }
+  return Object.keys(result).length ? { rateLimit: result } : {};
+}
+export type AIUsageContext = {
+  model: GroqModelId;
+  step: number;
+  durationMs: number;
+  outcome: string;
+  usage?: LanguageModelUsage;
+  headers?: Record<string, string>;
+};
+export function safeAIUsage(context: AIUsageContext) {
+  // Groq's installed adapter substitutes 0 for missing totals in partial usage.
+  // Prefer explicit raw usage *fields*, never serialize the raw usage object.
+  const raw = context.usage?.raw;
+  const rawObject = raw && typeof raw === "object" ? raw : undefined;
+  const detail = (value: unknown, key: string) =>
+    value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+  const tokens = {
+    inputTokens: count(rawObject ? rawObject.prompt_tokens : context.usage?.inputTokens),
+    cachedInputTokens: count(
+      rawObject
+        ? detail(rawObject.prompt_tokens_details, "cached_tokens")
+        : context.usage?.inputTokenDetails?.cacheReadTokens,
+    ),
+    outputTokens: count(rawObject ? rawObject.completion_tokens : context.usage?.outputTokens),
+    reasoningTokens: count(
+      rawObject
+        ? detail(rawObject.completion_tokens_details, "reasoning_tokens")
+        : context.usage?.outputTokenDetails?.reasoningTokens,
+    ),
+  };
+  return {
+    event: "ai_usage",
+    timestamp: new Date().toISOString(),
+    provider: "groq",
+    model: resolveGroqModel(context.model),
+    step: context.step === 2 ? 2 : 1,
+    durationMs: Number.isFinite(context.durationMs)
+      ? Math.max(0, Math.min(3_600_000, Math.round(context.durationMs)))
+      : 0,
+    outcome: [...tools, "text_only", "no_output", "failed", "multiple_tools"].includes(
+      context.outcome,
+    )
+      ? context.outcome
+      : "no_output",
+    ...(Object.fromEntries(
+      Object.entries(tokens).filter(([, value]) => value !== undefined),
+    ) as Partial<typeof tokens>),
+    ...safeRateLimits(context.headers),
+  };
+}
+export function createAIUsageLogger(options: LogOptions = {}) {
+  return (context: AIUsageContext): void => {
+    try {
+      writeRecord(safeAIUsage(context), true, options);
+    } catch {
+      /* Usage is best-effort, never a write/retry capability. */
     }
   };
 }
 export const logAIError = createAIErrorLogger();
+export const logAIUsage = createAIUsageLogger();

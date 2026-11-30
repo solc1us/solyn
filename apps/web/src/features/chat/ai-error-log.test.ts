@@ -18,7 +18,11 @@ import {
   AI_LOG_MAX_BYTES,
   aiErrorLogPath,
   createAIErrorLogger,
+  createAIUsageLogger,
+  safeAIUsage,
+  safeRateLimits,
   safeAIDiagnostic,
+  type AIUsageContext,
   type AIErrorContext,
 } from "./ai-error-log";
 
@@ -31,13 +35,23 @@ const context: AIErrorContext = {
   persistence: "confirmed",
 };
 const secret = "PRIVATE_USER_NOTE_TASK_KEY_PASSWORD_SESSION";
-function apiError(message: string, statusCode = 400, requestId = "req_0123456789abcdef") {
+function apiError(
+  message: string,
+  statusCode = 400,
+  requestId = "req_0123456789abcdef",
+  headers: Record<string, string> = {},
+) {
   return new APICallError({
     message,
     url: `https://private.example/${secret}`,
     requestBodyValues: { messages: secret },
     statusCode,
-    responseHeaders: { "x-request-id": requestId, authorization: secret, "set-cookie": secret },
+    responseHeaders: {
+      "x-request-id": requestId,
+      authorization: secret,
+      "set-cookie": secret,
+      ...headers,
+    },
     responseBody: JSON.stringify({ failed_generation: secret }),
     data: { error: { message: secret } },
     cause: new Error(secret),
@@ -260,5 +274,148 @@ test("production console logging never resolves/touches local storage and logger
     );
   } finally {
     f.close();
+  }
+});
+
+const usageContext: AIUsageContext = {
+  model: "openai/gpt-oss-20b",
+  step: 2,
+  durationMs: 12.4,
+  outcome: "searchTasks",
+};
+test("usage allowlists numeric fields and model, omits unknown totals rather than adapter-invented zeros", () => {
+  const usage = {
+    inputTokens: 0,
+    outputTokens: 7,
+    inputTokenDetails: {
+      noCacheTokens: undefined,
+      cacheReadTokens: undefined,
+      cacheWriteTokens: undefined,
+    },
+    outputTokenDetails: { textTokens: undefined, reasoningTokens: undefined },
+    totalTokens: 7,
+    raw: {
+      completion_tokens: 7,
+      completion_tokens_details: { reasoning_tokens: 2 },
+      private: secret,
+    },
+  } as AIUsageContext["usage"];
+  const record = safeAIUsage({
+    ...usageContext,
+    usage,
+    headers: { authorization: secret, "x-ratelimit-remaining-tokens": "42", "retry-after": "6.5" },
+    private: secret,
+  } as AIUsageContext);
+  assert.equal(record.model, "openai/gpt-oss-20b");
+  assert.equal(record.outputTokens, 7);
+  assert.equal(record.reasoningTokens, 2);
+  assert.equal("inputTokens" in record, false);
+  assert.equal("cachedInputTokens" in record, false);
+  assert.deepEqual(record.rateLimit, { remainingTokens: 42, retryAfterSeconds: 6.5 });
+  assert.doesNotMatch(JSON.stringify(record), new RegExp(secret));
+  const unavailable = safeAIUsage(usageContext);
+  for (const field of [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "reasoningTokens",
+    "totalTokens",
+    "rateLimit",
+  ])
+    assert.equal(field in unavailable, false);
+  assert.equal(safeAIUsage({ ...usageContext, outcome: secret }).outcome, "no_output");
+});
+
+test("rate metadata accepts only bounded protocol values, never arbitrary headers or error bodies", () => {
+  const headers = {
+    "retry-after": "6.5",
+    "x-ratelimit-limit-requests": "100",
+    "x-ratelimit-remaining-requests": "0",
+    "x-ratelimit-limit-tokens": "1000",
+    "x-ratelimit-remaining-tokens": "12",
+    "x-ratelimit-reset-requests": "2m3.5s",
+    "x-ratelimit-reset-tokens": "500ms",
+    authorization: secret,
+    "set-cookie": secret,
+  };
+  assert.deepEqual(safeRateLimits(headers).rateLimit, {
+    retryAfterSeconds: 6.5,
+    limitRequests: 100,
+    remainingRequests: 0,
+    limitTokens: 1000,
+    remainingTokens: 12,
+    resetRequests: "2m3.5s",
+    resetTokens: "500ms",
+  });
+  assert.deepEqual(
+    safeRateLimits(Object.fromEntries(Object.keys(headers).map((key) => [key, secret]))),
+    {},
+  );
+  assert.equal(
+    safeRateLimits({ "retry-after": "Sun, 29 Nov 2026 10:00:00 GMT" }).rateLimit?.retryAfterAt,
+    "2026-11-29T10:00:00.000Z",
+  );
+  const error = apiError(secret, 429, "req_0123456789abcdef", headers);
+  const diagnostic = safeAIDiagnostic(
+    { ...context, code: "RATE_LIMITED", model: "openai/gpt-oss-20b" },
+    error,
+  );
+  assert.equal(diagnostic.httpStatus, 429);
+  assert.equal(diagnostic.model, "openai/gpt-oss-20b");
+  assert.deepEqual(diagnostic.rateLimit, safeRateLimits(headers).rateLimit);
+  assert.doesNotMatch(JSON.stringify(diagnostic), new RegExp(secret));
+});
+
+test("usage root/web local path, bounded rotation and failing sink are isolated", () => {
+  const f = temporaryWeb();
+  const path = join(dirname(f.path), "ai-usage-log.txt");
+  try {
+    const fromRoot = createAIUsageLogger({ production: () => false, cwd: () => f.root });
+    fromRoot(usageContext);
+    createAIUsageLogger({ production: () => false, cwd: () => f.web })(usageContext);
+    assert.equal(readFileSync(path, "utf8").trim().split("\n").length, 2);
+    for (const fill of ["x", "y"]) {
+      writeFileSync(path, fill.repeat(AI_LOG_MAX_BYTES));
+      fromRoot(usageContext);
+      assert.equal(statSync(path + ".1").size, AI_LOG_MAX_BYTES);
+      assert.ok(statSync(path).size < 2048);
+    }
+    assert.deepEqual(readdirSync(dirname(path)).sort(), ["ai-usage-log.txt", "ai-usage-log.txt.1"]);
+    assert.doesNotThrow(() =>
+      createAIUsageLogger({
+        production: () => false,
+        cwd: () => {
+          throw Error(secret);
+        },
+      })(usageContext),
+    );
+    assert.doesNotThrow(() =>
+      createAIUsageLogger({
+        production: () => true,
+        consoleInfo: () => {
+          throw Error(secret);
+        },
+      })(usageContext),
+    );
+  } finally {
+    f.close();
+  }
+});
+
+test("actual production/Vercel usage logs are console-only and never resolve filesystem paths", () => {
+  const web = resolve(import.meta.dirname, "../../..");
+  const script = `import {createAIUsageLogger} from './src/features/chat/ai-error-log'; createAIUsageLogger({cwd:()=>{throw Error('filesystem forbidden')}})(${JSON.stringify(usageContext)});`;
+  for (const env of [
+    { NODE_ENV: "production", VERCEL: "" },
+    { NODE_ENV: "development", VERCEL: "1" },
+  ] as const) {
+    const child = spawnSync(process.execPath, ["-e", script], {
+      cwd: web,
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stderr, "");
+    assert.equal(JSON.parse(child.stdout.trim()).model, "openai/gpt-oss-20b");
   }
 });

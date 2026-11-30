@@ -2,7 +2,7 @@ import { createGroq } from "@ai-sdk/groq";
 
 import { ENV } from "@/env.server";
 import { chat } from "@/features/chat/server";
-import { CHAT_MODEL_ID, createChatStreamHandler } from "@/features/chat/stream-handler";
+import { createChatStreamHandler } from "@/features/chat/stream-handler";
 import { workspace } from "@/features/workspace/server";
 import { auth } from "@/services";
 
@@ -15,5 +15,6 @@ export const POST = createChatStreamHandler({
   getSession: async (request) => auth.api.getSession({ headers: request.headers }),
   getApiKey: () => ENV.GROQ_API_KEY,
   origin: ENV.BETTER_AUTH_URL,
-  model: (apiKey) => createGroq({ apiKey })(CHAT_MODEL_ID),
+  getModelId: () => ENV.GROQ_MODEL,
+  model: (apiKey, modelId) => createGroq({ apiKey })(modelId),
 });
